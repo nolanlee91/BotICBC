@@ -1,20 +1,38 @@
-import requests
-import time
 import os
-import json
-from datetime import datetime
+import sys
+import time
+from datetime import datetime, date, timedelta
+
+import requests
+
+# Không đệm stdout, nếu không log sẽ không hiện trên Railway
+try:
+    sys.stdout.reconfigure(line_buffering=True)
+except AttributeError:
+    pass
+
+# Nạp .env khi chạy local (trên Railway thì dùng Variables, không cần file này)
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except ImportError:
+    pass
 
 # ============================================================
-# CẤU HÌNH - Điền thông tin của bạn vào đây
+# CẤU HÌNH - Điền thông tin của bạn vào .env
 # ============================================================
 LAST_NAME       = os.getenv("ICBC_LAST_NAME", "NGUYEN")
 LICENSE_NUMBER  = os.getenv("ICBC_LICENSE", "1234567")
 KEYWORD         = os.getenv("ICBC_KEYWORD", "your_keyword")
 ICBC_LOCATION   = os.getenv("ICBC_LOCATION", "")  # Tên địa điểm đã đăng ký, để trống = check tất cả
 
-# Khoảng thời gian muốn tìm lịch (YYYY-MM-DD)
-SEARCH_FROM     = os.getenv("SEARCH_FROM", "2025-05-18")
-SEARCH_TO       = os.getenv("SEARCH_TO",   "2025-09-30")
+# Loại bài thi. Class 5 road test = "5-R-1", Class 7 (novice) = "7-R-1"
+EXAM_TYPE       = os.getenv("ICBC_EXAM_TYPE", "5-R-1")
+
+# Khoảng thời gian muốn tìm lịch (YYYY-MM-DD).
+# SEARCH_TO nên đặt NGAY TRƯỚC ngày thi hiện tại của bạn — chỉ báo slot sớm hơn.
+SEARCH_FROM     = os.getenv("SEARCH_FROM") or date.today().isoformat()
+SEARCH_TO       = os.getenv("SEARCH_TO") or (date.today() + timedelta(days=90)).isoformat()
 
 # Telegram
 TELEGRAM_TOKEN  = os.getenv("TELEGRAM_TOKEN", "123456:ABC-your-bot-token")
@@ -23,26 +41,39 @@ TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "your_chat_id")
 # Check mỗi bao nhiêu giây (60s là ổn, đừng để quá ngắn sẽ bị block)
 CHECK_INTERVAL  = int(os.getenv("CHECK_INTERVAL", "60"))
 
+# Số slot tối đa hiển thị trong 1 tin nhắn
+MAX_SLOTS_SHOWN = int(os.getenv("MAX_SLOTS_SHOWN", "5"))
+
+# Gửi tin "bot vẫn sống" mỗi bao nhiêu giờ (0 = tắt)
+HEARTBEAT_HOURS = float(os.getenv("HEARTBEAT_HOURS", "6"))
+
 # ============================================================
 # DANH SÁCH ĐỊA ĐIỂM THI - Vancouver area
 # ============================================================
 # Tìm thêm location ID: mở DevTools khi dùng ICBC website,
 # xem network request đến /appointment/availableappointments
 LOCATIONS = {
-    "Point Grey (Vancouver)"    : 9,
-    "Vancouver (Kingsway)"      : 275,
-    "Burnaby (Cariboo)"         : 8,
-    "New Westminster"           : 93,
-    "Surrey"                    : 11,
-    "Richmond"                  : 271,
-    "North Vancouver"           : 269,
-    "Coquitlam"                 : 270,
+    # ĐÃ XÁC MINH bằng API (posId lấy từ booking thật):
+    "Burnaby (3880 Lougheed Hwy)": 2,
+
+    # CHƯA XÁC MINH - id lấy từ repo gốc, có thể sai.
+    # Bỏ comment và kiểm tra trước khi dùng.
+    # "Point Grey (Vancouver)"  : 9,
+    # "Vancouver (Kingsway)"    : 275,
+    # "New Westminster"         : 93,
+    # "Surrey"                  : 11,
+    # "Richmond"                : 271,
+    # "North Vancouver"         : 269,
+    # "Coquitlam"               : 270,
 }
 
 # ============================================================
 # API ICBC
 # ============================================================
 BASE_URL = "https://onlinebusiness.icbc.com/deas-api/v1"
+BOOKING_URL = "https://onlinebusiness.icbc.com/webdeas-ui/home"
+
+USER_AGENT = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36"
 
 def login():
     """Đăng nhập vào ICBC, lấy access token."""
@@ -54,28 +85,55 @@ def login():
     }
     headers = {
         "Content-Type": "application/json",
-        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36",
+        "User-Agent": USER_AGENT,
     }
     resp = requests.put(url, json=payload, headers=headers, timeout=15)
     resp.raise_for_status()
-    data = resp.json()
-    token = data.get("auth")
+
+    # ICBC trả token ở response header "Authorization: Bearer eyJ...",
+    # KHÔNG phải trong body. Body chỉ chứa thông tin tài khoản.
+    token = resp.headers.get("Authorization")
     if not token:
-        raise ValueError(f"Đăng nhập thất bại: {data}")
+        data = resp.json()
+        token = data.get("auth")  # fallback phòng khi API đổi
+    if not token:
+        raise ValueError(f"Đăng nhập thất bại, không tìm thấy token. Body: {resp.text[:300]}")
+
     print(f"[{now()}] Đăng nhập thành công")
     return token
 
-def get_appointments(token, pos_id, location_name):
-    """Lấy danh sách lịch trống tại một địa điểm."""
-    url = f"{BASE_URL}/appointment/availableAppointments"
+def slot_date(appt):
+    """Ngày của slot, dạng YYYY-MM-DD."""
+    return (appt.get("appointmentDt") or {}).get("date", "")
+
+def slot_time(appt):
+    """Giờ của slot, dạng HH:MM. API trả về ở startTm hoặc appointmentDt.time."""
+    raw = appt.get("startTm") or (appt.get("appointmentDt") or {}).get("time") or ""
+    return raw[:5]
+
+def slot_key(pos_id, appt):
+    return f"{pos_id}_{slot_date(appt)}_{slot_time(appt)}"
+
+def slot_is_future(appt, reference):
+    """True nếu slot còn ở tương lai. Không parse được thì giữ lại cho chắc."""
+    try:
+        return datetime.strptime(
+            f"{slot_date(appt)} {slot_time(appt)}", "%Y-%m-%d %H:%M"
+        ) > reference
+    except ValueError:
+        return True
+
+def get_appointments(token, pos_id):
+    """Lấy danh sách lịch trống tại một địa điểm, đã lọc theo ngày và sắp xếp."""
+    url = f"{BASE_URL}/web/getAvailableAppointments"
     headers = {
         "Content-Type": "application/json",
         "Authorization": token,
-        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36",
+        "User-Agent": USER_AGENT,
     }
     payload = {
         "aPosID": pos_id,
-        "examType": "5-R-1",          # Class 5 Road Test
+        "examType": EXAM_TYPE,
         "examDate": SEARCH_FROM,
         "ignoreReserveTime": "false",
         "prfDaysOfWeek": "[0,1,2,3,4,5,6]",  # Tất cả các ngày trong tuần
@@ -90,13 +148,19 @@ def get_appointments(token, pos_id, location_name):
 
     resp.raise_for_status()
     appointments = resp.json()
+    if not isinstance(appointments, list):
+        return [], None
 
-    # Lọc theo khoảng ngày mong muốn
-    filtered = []
-    for appt in appointments:
-        appt_date = appt.get("appointmentDt", {}).get("date", "")
-        if SEARCH_FROM <= appt_date <= SEARCH_TO:
-            filtered.append(appt)
+    # Lọc theo khoảng ngày mong muốn (so sánh chuỗi YYYY-MM-DD là đúng thứ tự)
+    # và bỏ slot đã qua giờ - API vẫn trả về slot của hôm nay dù giờ đã trôi qua.
+    current = datetime.now()
+    filtered = [
+        a for a in appointments
+        if SEARCH_FROM <= slot_date(a) <= SEARCH_TO and slot_is_future(a, current)
+    ]
+
+    # API không đảm bảo đã sắp xếp -> tự sắp theo (ngày, giờ)
+    filtered.sort(key=lambda a: (slot_date(a), slot_time(a)))
 
     return filtered, None
 
@@ -107,6 +171,7 @@ def send_telegram(message):
         "chat_id": TELEGRAM_CHAT_ID,
         "text": message,
         "parse_mode": "HTML",
+        "disable_web_page_preview": True,
     }
     try:
         resp = requests.post(url, json=payload, timeout=10)
@@ -115,15 +180,20 @@ def send_telegram(message):
     except Exception as e:
         print(f"[{now()}] Lỗi gửi Telegram: {e}")
 
-def format_appointment(appt, location_name):
-    """Format thông tin lịch thi để hiển thị."""
-    dt = appt.get("appointmentDt", {})
-    date = dt.get("date", "N/A")
-    time_str = dt.get("time", "N/A")
-    # Chuyển từ "08:00:00" → "08:00"
-    if len(time_str) > 5:
-        time_str = time_str[:5]
-    return f"📍 {location_name}\n📅 {date} lúc {time_str}"
+def build_alert(location_name, new_slots, total):
+    """Soạn tin nhắn báo slot mới."""
+    lines = [f"🎉 <b>Có {len(new_slots)} slot mới tại {location_name}!</b>", ""]
+    for appt in new_slots[:MAX_SLOTS_SHOWN]:
+        lines.append(f"📅 {slot_date(appt)} lúc {slot_time(appt)}")
+    if len(new_slots) > MAX_SLOTS_SHOWN:
+        lines.append(f"... và {len(new_slots) - MAX_SLOTS_SHOWN} slot nữa")
+    lines += [
+        "",
+        f"Tổng <b>{total}</b> slot trong khoảng {SEARCH_FROM} → {SEARCH_TO}",
+        "",
+        f"👉 Đặt ngay: {BOOKING_URL}",
+    ]
+    return "\n".join(lines)
 
 def now():
     return datetime.now().strftime("%H:%M:%S")
@@ -144,66 +214,61 @@ def main():
     else:
         active_locations = LOCATIONS
 
+    if SEARCH_FROM > SEARCH_TO:
+        raise ValueError(f"SEARCH_FROM ({SEARCH_FROM}) phải <= SEARCH_TO ({SEARCH_TO})")
+
     print("=" * 50)
     print("🚗 ICBC Road Test Slot Bot")
+    print(f"Loại thi: {EXAM_TYPE}")
     print(f"Kiểm tra mỗi {CHECK_INTERVAL} giây")
     print(f"Tìm lịch từ {SEARCH_FROM} đến {SEARCH_TO}")
     print(f"Địa điểm: {', '.join(active_locations.keys())}")
     print("=" * 50)
 
-    # Gửi thông báo start
     send_telegram(
         f"🤖 <b>Bot ICBC đã khởi động!</b>\n"
-        f"Đang tìm lịch Class 5 từ {SEARCH_FROM} → {SEARCH_TO}\n"
+        f"Đang tìm lịch {EXAM_TYPE} từ {SEARCH_FROM} → {SEARCH_TO}\n"
         f"Check mỗi {CHECK_INTERVAL}s tại: {', '.join(active_locations.keys())}"
     )
 
     token = None
-    last_found = {}  # Lưu slot đã thông báo để tránh spam
+    seen = {}                 # location_name -> set các slot key đã thông báo
+    last_heartbeat = time.time()
 
     while True:
         try:
-            # Login hoặc refresh token
             if token is None:
                 token = login()
 
-            found_any = False
-
             for location_name, pos_id in active_locations.items():
                 try:
-                    appointments, error = get_appointments(token, pos_id, location_name)
+                    appointments, error = get_appointments(token, pos_id)
 
                     if error == "expired_token":
                         print(f"[{now()}] Token hết hạn, đăng nhập lại...")
                         token = login()
-                        appointments, error = get_appointments(token, pos_id, location_name)
+                        appointments, error = get_appointments(token, pos_id)
 
-                    if appointments:
-                        # Lấy slot sớm nhất
-                        earliest = appointments[0]
-                        slot_key = f"{pos_id}_{earliest.get('appointmentDt', {}).get('date')}"
+                    if appointments is None:
+                        continue
 
-                        # Chỉ thông báo nếu slot này chưa thông báo trước đó
-                        if slot_key not in last_found:
-                            found_any = True
-                            last_found[slot_key] = True
+                    current_keys = {slot_key(pos_id, a) for a in appointments}
+                    previous_keys = seen.get(location_name, set())
+                    # Slot mới = có bây giờ nhưng vòng trước chưa thấy.
+                    # Gán lại current_keys cũng tự dọn slot đã biến mất, nên nếu
+                    # slot đó quay lại sau này thì vẫn được báo tiếp.
+                    new_slots = [a for a in appointments if slot_key(pos_id, a) not in previous_keys]
+                    seen[location_name] = current_keys
 
-                            msg = (
-                                f"🎉 <b>Có lịch thi mới!</b>\n\n"
-                                f"{format_appointment(earliest, location_name)}\n\n"
-                                f"Còn <b>{len(appointments)}</b> slot tại địa điểm này\n\n"
-                                f"👉 Đặt ngay: https://onlinebusiness.icbc.com/webdeas-ui/home"
-                            )
-                            send_telegram(msg)
-                            print(f"[{now()}] Tìm thấy slot tại {location_name}!")
-                        else:
-                            print(f"[{now()}] {location_name}: slot cũ, bỏ qua")
+                    if new_slots:
+                        send_telegram(build_alert(location_name, new_slots, len(appointments)))
+                        earliest = new_slots[0]
+                        print(f"[{now()}] {location_name}: {len(new_slots)} slot mới, "
+                              f"sớm nhất {slot_date(earliest)} {slot_time(earliest)}")
+                    elif appointments:
+                        print(f"[{now()}] {location_name}: {len(appointments)} slot, không có gì mới")
                     else:
                         print(f"[{now()}] {location_name}: không có lịch")
-                        # Xóa key cũ nếu slot đã biến mất
-                        keys_to_remove = [k for k in last_found if k.startswith(f"{pos_id}_")]
-                        for k in keys_to_remove:
-                            del last_found[k]
 
                     time.sleep(2)  # Nhỏ delay giữa mỗi location
 
@@ -211,6 +276,14 @@ def main():
                     print(f"[{now()}] Lỗi HTTP tại {location_name}: {e}")
                 except Exception as e:
                     print(f"[{now()}] Lỗi tại {location_name}: {e}")
+
+            if HEARTBEAT_HOURS > 0 and time.time() - last_heartbeat >= HEARTBEAT_HOURS * 3600:
+                total = sum(len(v) for v in seen.values())
+                send_telegram(
+                    f"💓 Bot vẫn đang chạy. Hiện theo dõi {total} slot "
+                    f"trong khoảng {SEARCH_FROM} → {SEARCH_TO}."
+                )
+                last_heartbeat = time.time()
 
             print(f"[{now()}] Hoàn thành 1 vòng check. Chờ {CHECK_INTERVAL}s...")
             time.sleep(CHECK_INTERVAL)
@@ -221,7 +294,7 @@ def main():
             break
         except Exception as e:
             print(f"[{now()}] Lỗi nghiêm trọng: {e}")
-            print(f"Thử lại sau 30 giây...")
+            print("Thử lại sau 30 giây...")
             token = None
             time.sleep(30)
 

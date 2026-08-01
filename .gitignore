@@ -1,0 +1,12 @@
+.env
+.claude/
+__pycache__/
+*.pyc
+venv/
+.venv/
+
+# Ảnh chụp màn hình chứa số bằng lái, email, số điện thoại
+*.png
+*.jpg
+*.jpeg
+Screenshot*
