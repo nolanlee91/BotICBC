@@ -343,4 +343,18 @@ def main():
             time.sleep(30)
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except KeyboardInterrupt:
+        pass
+    except Exception as e:
+        # Crash trước cả vòng lặp chính (vd: cấu hình sai) -> cố báo về
+        # Telegram trước khi chết, không thì bot chết ngầm không ai biết.
+        print(f"[{now()}] CRASH: {e}")
+        send_telegram(
+            f"💥 <b>Bot crash ngay khi khởi động!</b>\n"
+            f"<code>{e}</code>\n"
+            f"Sửa cấu hình trong Railway Variables rồi redeploy.\n"
+            f"(Hay gặp nhất: SEARCH_TO đã qua ngày hôm nay, hoặc sai tên ICBC_LOCATION)"
+        )
+        raise
