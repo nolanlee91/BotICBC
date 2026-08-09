@@ -1,9 +1,18 @@
 import os
 import sys
 import time
-from datetime import datetime, date, timedelta
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 
 import requests
+
+# Giờ Vancouver - server Railway chạy UTC (nhanh hơn 7-8 tiếng),
+# nếu dùng giờ server để so sánh thì slot trong ngày sẽ bị coi là "đã qua giờ".
+VANCOUVER_TZ = ZoneInfo("America/Vancouver")
+
+def vancouver_now():
+    """Giờ hiện tại ở Vancouver (naive, để so sánh với giờ slot ICBC trả về)."""
+    return datetime.now(VANCOUVER_TZ).replace(tzinfo=None)
 
 # Không đệm stdout, nếu không log sẽ không hiện trên Railway
 try:
@@ -31,8 +40,8 @@ EXAM_TYPE       = os.getenv("ICBC_EXAM_TYPE", "5-R-1")
 
 # Khoảng thời gian muốn tìm lịch (YYYY-MM-DD).
 # SEARCH_TO nên đặt NGAY TRƯỚC ngày thi hiện tại của bạn — chỉ báo slot sớm hơn.
-SEARCH_FROM     = os.getenv("SEARCH_FROM") or date.today().isoformat()
-SEARCH_TO       = os.getenv("SEARCH_TO") or (date.today() + timedelta(days=90)).isoformat()
+SEARCH_FROM     = os.getenv("SEARCH_FROM") or vancouver_now().date().isoformat()
+SEARCH_TO       = os.getenv("SEARCH_TO") or (vancouver_now().date() + timedelta(days=90)).isoformat()
 
 # Telegram
 TELEGRAM_TOKEN  = os.getenv("TELEGRAM_TOKEN", "123456:ABC-your-bot-token")
@@ -88,7 +97,9 @@ def login():
         "User-Agent": USER_AGENT,
     }
     resp = requests.put(url, json=payload, headers=headers, timeout=15)
-    resp.raise_for_status()
+    if resp.status_code != 200:
+        # Kèm body vào lỗi để biết lý do (sai keyword, bị chặn, API đổi...)
+        raise ValueError(f"Đăng nhập thất bại (HTTP {resp.status_code}): {resp.text[:200]}")
 
     # ICBC trả token ở response header "Authorization: Bearer eyJ...",
     # KHÔNG phải trong body. Body chỉ chứa thông tin tài khoản.
@@ -153,7 +164,7 @@ def get_appointments(token, pos_id):
 
     # Lọc theo khoảng ngày mong muốn (so sánh chuỗi YYYY-MM-DD là đúng thứ tự)
     # và bỏ slot đã qua giờ - API vẫn trả về slot của hôm nay dù giờ đã trôi qua.
-    current = datetime.now()
+    current = vancouver_now()
     filtered = [
         a for a in appointments
         if SEARCH_FROM <= slot_date(a) <= SEARCH_TO and slot_is_future(a, current)
@@ -196,7 +207,7 @@ def build_alert(location_name, new_slots, total):
     return "\n".join(lines)
 
 def now():
-    return datetime.now().strftime("%H:%M:%S")
+    return vancouver_now().strftime("%H:%M:%S")
 
 # ============================================================
 # VÒNG LẶP CHÍNH
@@ -235,10 +246,22 @@ def main():
     seen = {}                 # location_name -> set các slot key đã thông báo
     last_heartbeat = time.time()
 
+    # Chống chết ngầm: nếu lỗi lặp lại liên tục thì báo về Telegram
+    # (tối đa 1 tin/giờ để không spam), và báo lại khi bot hồi phục.
+    consecutive_errors = 0
+    last_error_notify = 0.0
+    ERROR_NOTIFY_AFTER = 3          # báo sau 3 lần lỗi liên tiếp
+    ERROR_NOTIFY_INTERVAL = 3600    # nhắc lại mỗi 1 giờ nếu vẫn lỗi
+    location_errors = {}            # location_name -> số lần lỗi liên tiếp
+
     while True:
         try:
             if token is None:
                 token = login()
+
+            if consecutive_errors >= ERROR_NOTIFY_AFTER:
+                send_telegram("✅ Bot đã hoạt động trở lại sau sự cố.")
+            consecutive_errors = 0
 
             for location_name, pos_id in active_locations.items():
                 try:
@@ -272,10 +295,20 @@ def main():
 
                     time.sleep(2)  # Nhỏ delay giữa mỗi location
 
-                except requests.HTTPError as e:
-                    print(f"[{now()}] Lỗi HTTP tại {location_name}: {e}")
                 except Exception as e:
                     print(f"[{now()}] Lỗi tại {location_name}: {e}")
+                    location_errors[location_name] = location_errors.get(location_name, 0) + 1
+                    # Địa điểm lỗi liên tục nhiều vòng -> báo Telegram (1 tin/giờ)
+                    if (location_errors[location_name] >= ERROR_NOTIFY_AFTER
+                            and time.time() - last_error_notify >= ERROR_NOTIFY_INTERVAL):
+                        send_telegram(
+                            f"⚠️ <b>Bot đang gặp lỗi khi check {location_name}</b>\n"
+                            f"Lỗi lần {location_errors[location_name]} liên tiếp: <code>{e}</code>\n"
+                            f"Bot vẫn tự thử lại, xem log trên Railway để biết chi tiết."
+                        )
+                        last_error_notify = time.time()
+                else:
+                    location_errors[location_name] = 0
 
             if HEARTBEAT_HOURS > 0 and time.time() - last_heartbeat >= HEARTBEAT_HOURS * 3600:
                 total = sum(len(v) for v in seen.values())
@@ -293,8 +326,19 @@ def main():
             send_telegram("🛑 Bot ICBC đã dừng.")
             break
         except Exception as e:
-            print(f"[{now()}] Lỗi nghiêm trọng: {e}")
+            consecutive_errors += 1
+            print(f"[{now()}] Lỗi nghiêm trọng (lần {consecutive_errors} liên tiếp): {e}")
             print("Thử lại sau 30 giây...")
+            # Trước đây bot chết ngầm ở đây: lỗi lặp vô hạn mà không báo ai.
+            if (consecutive_errors >= ERROR_NOTIFY_AFTER
+                    and time.time() - last_error_notify >= ERROR_NOTIFY_INTERVAL):
+                send_telegram(
+                    f"🚨 <b>Bot đang lỗi, chưa check được lịch!</b>\n"
+                    f"Lỗi lần {consecutive_errors} liên tiếp: <code>{e}</code>\n"
+                    f"Thường do sai thông tin đăng nhập ICBC hoặc ICBC chặn/đổi API.\n"
+                    f"Bot vẫn tự thử lại mỗi 30s. Xem log trên Railway để biết chi tiết."
+                )
+                last_error_notify = time.time()
             token = None
             time.sleep(30)
 
