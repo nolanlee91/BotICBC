@@ -50,8 +50,9 @@ TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "your_chat_id")
 # Check mỗi bao nhiêu giây (60s là ổn, đừng để quá ngắn sẽ bị block)
 CHECK_INTERVAL  = int(os.getenv("CHECK_INTERVAL", "60"))
 
-# Số slot tối đa hiển thị trong 1 tin nhắn
-MAX_SLOTS_SHOWN = int(os.getenv("MAX_SLOTS_SHOWN", "5"))
+# Số slot tối đa hiển thị trong 1 tin nhắn (tin nhắn liệt kê toàn bộ
+# slot đang trống, vượt quá số này thì gộp thành "... và N slot nữa")
+MAX_SLOTS_SHOWN = int(os.getenv("MAX_SLOTS_SHOWN", "20"))
 
 # Gửi tin "bot vẫn sống" mỗi bao nhiêu giờ (0 = tắt)
 HEARTBEAT_HOURS = float(os.getenv("HEARTBEAT_HOURS", "6"))
@@ -191,16 +192,23 @@ def send_telegram(message):
     except Exception as e:
         print(f"[{now()}] Lỗi gửi Telegram: {e}")
 
-def build_alert(location_name, new_slots, total):
-    """Soạn tin nhắn báo slot mới."""
-    lines = [f"🎉 <b>Có {len(new_slots)} slot mới tại {location_name}!</b>", ""]
-    for appt in new_slots[:MAX_SLOTS_SHOWN]:
-        lines.append(f"📅 {slot_date(appt)} lúc {slot_time(appt)}")
-    if len(new_slots) > MAX_SLOTS_SHOWN:
-        lines.append(f"... và {len(new_slots) - MAX_SLOTS_SHOWN} slot nữa")
+def build_alert(location_name, new_slots, appointments):
+    """Soạn tin nhắn: liệt kê TOÀN BỘ slot đang trống trong lần quét này,
+    slot mới xuất hiện được đánh dấu 🆕, khỏi phải dò lại tin nhắn cũ."""
+    new_keys = {(slot_date(a), slot_time(a)) for a in new_slots}
+    lines = [
+        f"🎉 <b>{location_name}</b>\n"
+        f"<b>{len(new_slots)} slot mới</b> · tổng <b>{len(appointments)}</b> slot đang trống:",
+        "",
+    ]
+    for appt in appointments[:MAX_SLOTS_SHOWN]:
+        mark = "🆕" if (slot_date(appt), slot_time(appt)) in new_keys else "📅"
+        lines.append(f"{mark} {slot_date(appt)} lúc {slot_time(appt)}")
+    if len(appointments) > MAX_SLOTS_SHOWN:
+        lines.append(f"... và {len(appointments) - MAX_SLOTS_SHOWN} slot nữa")
     lines += [
         "",
-        f"Tổng <b>{total}</b> slot trong khoảng {SEARCH_FROM} → {SEARCH_TO}",
+        f"Khoảng tìm: {SEARCH_FROM} → {SEARCH_TO}",
         "",
         f"👉 Đặt ngay: {BOOKING_URL}",
     ]
@@ -284,7 +292,7 @@ def main():
                     seen[location_name] = current_keys
 
                     if new_slots:
-                        send_telegram(build_alert(location_name, new_slots, len(appointments)))
+                        send_telegram(build_alert(location_name, new_slots, appointments))
                         earliest = new_slots[0]
                         print(f"[{now()}] {location_name}: {len(new_slots)} slot mới, "
                               f"sớm nhất {slot_date(earliest)} {slot_time(earliest)}")
