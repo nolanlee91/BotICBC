@@ -66,9 +66,13 @@ LOCATIONS = {
     # ĐÃ XÁC MINH bằng API (posId lấy từ booking thật):
     "Burnaby (3880 Lougheed Hwy)": 2,
 
+    # posId lấy từ repo gốc, CHƯA xác minh bằng booking thật.
+    # Khi bot báo slot đầu tiên, đối chiếu với trang ICBC xem có đúng
+    # là lịch của điểm này không rồi hẵng tin hẳn.
+    "Point Grey (4126 Macdonald St, Vancouver)": 9,
+
     # CHƯA XÁC MINH - id lấy từ repo gốc, có thể sai.
     # Bỏ comment và kiểm tra trước khi dùng.
-    # "Point Grey (Vancouver)"  : 9,
     # "Vancouver (Kingsway)"    : 275,
     # "New Westminster"         : 93,
     # "Surrey"                  : 11,
