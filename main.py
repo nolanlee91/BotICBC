@@ -159,7 +159,9 @@ def get_appointments(token, pos_id):
     }
     resp = requests.post(url, json=payload, headers=headers, timeout=15)
 
-    if resp.status_code == 401:
+    # Token ICBC chỉ sống 30 phút. Hết hạn thì ICBC trả 403 (không phải 401),
+    # trước đây bot không đăng nhập lại nên kẹt lỗi 403 mãi.
+    if resp.status_code in (401, 403):
         return None, "expired_token"
 
     resp.raise_for_status()
